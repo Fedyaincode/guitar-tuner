@@ -51,6 +51,32 @@ export const TUNING_PRESETS = {
       { num: 1, name: 'D#4', midi: 63 },
     ],
   },
+  dropCSharp: {
+    id: 'dropCSharp',
+    name: 'Drop C#',
+    shortNotes: 'C#2 G#2 C#3 F#3 A#3 D#4',
+    strings: [
+      { num: 6, name: 'C#2', midi: 37 },
+      { num: 5, name: 'G#2', midi: 44 },
+      { num: 4, name: 'C#3', midi: 49 },
+      { num: 3, name: 'F#3', midi: 54 },
+      { num: 2, name: 'A#3', midi: 58 },
+      { num: 1, name: 'D#4', midi: 63 },
+    ],
+  },
+  dropC: {
+    id: 'dropC',
+    name: 'Drop C',
+    shortNotes: 'C2 G2 C3 F3 A3 D4',
+    strings: [
+      { num: 6, name: 'C2', midi: 36 },
+      { num: 5, name: 'G2', midi: 43 },
+      { num: 4, name: 'C3', midi: 48 },
+      { num: 3, name: 'F3', midi: 53 },
+      { num: 2, name: 'A3', midi: 57 },
+      { num: 1, name: 'D4', midi: 62 },
+    ],
+  },
   openG: {
     id: 'openG',
     name: 'Open G',
@@ -324,7 +350,7 @@ export class TunerAudioController {
     this.floatBuffer = null;
     this.byteBuffer = null;
 
-    this.detector = new YinDetector({ minFreq: 60, maxFreq: 1000, threshold: 0.14 });
+    this.detector = new YinDetector({ minFreq: 48, maxFreq: 1000, threshold: 0.14 });
     this.tracker = new PitchTracker();
 
     this.isRunning = false;
@@ -426,10 +452,10 @@ export class TunerAudioController {
     this.stream = stream;
     this.source = this.audioCtx.createMediaStreamSource(stream);
 
-    // Мягкий фильтр инфранизких частот (45 Гц) убирает гул рук/стола, не затрагивая гитарный диапазон >= 60 Гц
+    // Мягкий фильтр инфранизких частот (38 Гц) убирает гул рук/стола, не затрагивая пониженные строи (Drop C / C2 = 65.4 Гц)
     this.highpass = this.audioCtx.createBiquadFilter();
     this.highpass.type = 'highpass';
-    this.highpass.frequency.value = 45;
+    this.highpass.frequency.value = 38;
     this.highpass.Q.value = 0.707;
 
     // AnalyserNode с fftSize = 8192 для максимальной точности на басовых струнах
