@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+  />
+  <meta name="theme-color" content="#050810" />
+  <meta name="description" content="Современный хроматический гитарный тюнер (PWA) с поддержкой iOS Safari и популярных гитарных строев." />
+
+  <!-- Мета-теги PWA для iOS Safari (добавление на экран «Домой» на весь экран без адресной строки) -->
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Тюнер" />
+  <meta name="format-detection" content="telephone=no" />
+
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+
+  <title>Хроматический Гитарный Тюнер</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-frame">
+    <!-- ==================== СТАРТОВЫЙ ЭКРАН ==================== -->
+    <section id="startScreen" class="screen start-screen" aria-label="Запуск гитарного тюнера">
+      <div class="start-hero">
+        <div class="logo-badge" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="56" height="56" fill="none">
+            <path
+              d="M12 44 A 24 24 0 0 1 52 44"
+              stroke="#334155"
+              stroke-width="5"
+              stroke-linecap="round"
+            />
+            <path
+              d="M27 20.6 A 24 24 0 0 1 37 20.6"
+              stroke="#22c55e"
+              stroke-width="5.5"
+              stroke-linecap="round"
+            />
+            <line x1="32" y1="44" x2="32" y2="16" stroke="#22c55e" stroke-width="3.5" stroke-linecap="round" />
+            <circle cx="32" cy="44" r="5" fill="#f8fafc" />
+          </svg>
+        </div>
+
+        <h1 class="start-title">Гитарный тюнер</h1>
+        <p class="start-subtitle">
+          Хроматическая настройка высокой точности (YIN&nbsp;DSP) · 60–1000&nbsp;Гц
+        </p>
+
+        <!-- Блок ошибок и инструкций (HTTPS / доступ к микрофону) -->
+        <div id="errorCard" class="error-card hidden" role="alert" aria-live="assertive">
+          <div class="error-header">
+            <span class="error-icon" aria-hidden="true">⚠️</span>
+            <strong id="errorTitle">Не удалось включить микрофон</strong>
+          </div>
+          <p id="errorMessage" class="error-message"></p>
+          <ul id="errorSteps" class="error-steps"></ul>
+        </div>
+
+        <!-- Главная стартовая кнопка (строго синхронный запуск AudioContext в обработчике клика) -->
+        <button id="startTunerBtn" class="start-cta-btn" type="button">
+          <span class="cta-pulse" aria-hidden="true"></span>
+          <svg class="cta-mic-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.2">
+            <rect x="9" y="2" width="6" height="12" rx="3"></rect>
+            <path d="M5 10a7 7 0 0 0 14 0"></path>
+            <line x1="12" y1="17" x2="12" y2="22"></line>
+            <line x1="8" y1="22" x2="16" y2="22"></line>
+          </svg>
+          <span id="startBtnText">Включить тюнер</span>
+        </button>
+
+        <button id="previewModeBtn" class="ghost-link-btn" type="button">
+          Открыть камертон струн без микрофона
+        </button>
+      </div>
+
+      <footer class="start-footer">
+        <div class="pwa-tip">
+          <span class="pwa-tip-icon" aria-hidden="true">📱</span>
+          <span>
+            <strong>Для iPhone:</strong> нажмите «Поделиться» → <em>«На экран „Домой“»</em> для полноэкранного режима PWA.
+          </span>
+        </div>
+      </footer>
+    </section>
+
+    <!-- ==================== ГЛАВНЫЙ ЭКРАН ТЮНЕРА ==================== -->
+    <main id="tunerScreen" class="screen tuner-screen hidden" aria-label="Экран настройки гитары">
+      <!-- Верхняя панель статуса и калибровки -->
+      <header class="tuner-topbar">
+        <button id="toggleMicTopBtn" class="mic-pill-btn active" type="button" title="Включить или остановить микрофон">
+          <span class="live-dot" id="liveDot"></span>
+          <span id="micStateLabel">Слушаю</span>
+        </button>
+
+        <div class="a4-control" title="Калибровка эталонной частоты ноты Ля (A4)">
+          <button id="a4DecBtn" class="a4-step-btn" type="button" aria-label="Уменьшить A4">−</button>
+          <button id="a4ResetBtn" class="a4-val-btn" type="button" title="Нажмите для сброса на 440 Гц">
+            A4 = <span id="a4HzText">440</span> Гц
+          </button>
+          <button id="a4IncBtn" class="a4-step-btn" type="button" aria-label="Увеличить A4">+</button>
+        </div>
+
+        <button
+          id="refSoundToggleBtn"
+          class="sound-pill-btn active"
+          type="button"
+          aria-pressed="true"
+          title="Звучание эталонной струны при нажатии"
+        >
+          🔊 Тон
+        </button>
+      </header>
+
+      <!-- Всплывающее предупреждение на главном экране (если нужно включить микрофон) -->
+      <div id="inlineAlert" class="inline-alert hidden" role="status"></div>
+
+      <!-- Центральный блок: дуговая шкала, огромная нота, бегунок центов и частоты -->
+      <section class="meter-card" id="meterCard" data-zone="idle">
+        <!-- Дуговая шкала отклонения (-50 ... 0 ... +50 cents) -->
+        <div class="arc-wrapper">
+          <canvas id="arcCanvas" width="440" height="205" aria-label="Шкала отклонения в центах"></canvas>
+
+          <!-- Огромная буква ноты по центру -->
+          <div class="giant-note-wrap" id="giantNoteWrap">
+            <div class="string-match-pill" id="stringMatchPill">Сыграйте открытую струну</div>
+            <div class="giant-note" id="giantNote" aria-live="polite">
+              <span class="note-char" id="noteChar">—</span>
+              <span class="note-meta">
+                <span class="note-sharp" id="noteSharp"></span>
+                <span class="note-oct" id="noteOct"></span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Плавный горизонтальный бегунок (-50 ... 0 ... +50 cents) -->
+        <div class="linear-meter" aria-hidden="true">
+          <div class="linear-labels">
+            <span>−50</span>
+            <span>−25</span>
+            <span class="zero-mark">0 ct</span>
+            <span>+25</span>
+            <span>+50</span>
+          </div>
+          <div class="linear-track">
+            <div class="sweet-zone"></div>
+            <div class="center-tick"></div>
+            <div class="linear-fill" id="linearFill"></div>
+            <div class="linear-thumb" id="linearThumb"></div>
+          </div>
+        </div>
+
+        <!-- Крупная контрастная подсказка («Ниже / Подтяни», «Настроено», «Выше / Опусти») -->
+        <div class="tuning-hint-pill" id="tuningHintPill" data-zone="idle">
+          <span class="cents-readout" id="centsReadout">0.0 cents</span>
+          <span class="hint-divider">·</span>
+          <span class="hint-action" id="hintAction">Ожидание звука струны…</span>
+        </div>
+
+        <!-- Точная текущая и целевая частота в Герцах + индикатор уровня сигнала -->
+        <div class="freq-bar">
+          <div class="freq-box">
+            <span class="freq-caption">Текущая</span>
+            <strong class="freq-number" id="currentFreqText">— Гц</strong>
+          </div>
+          <div class="rms-meter-box" title="Уровень входного сигнала микрофона">
+            <span class="freq-caption">Сигнал</span>
+            <div class="rms-track">
+              <div class="rms-fill" id="rmsFill"></div>
+            </div>
+          </div>
+          <div class="freq-box freq-box-right">
+            <span class="freq-caption">Целевая</span>
+            <strong class="freq-number target" id="targetFreqText">— Гц</strong>
+          </div>
+        </div>
+      </section>
+
+      <!-- Нижний блок: выбор строя (Presets) и кнопки струн от 6-й до 1-й -->
+      <section class="presets-card" aria-label="Выбор гитарного строя и струн">
+        <div class="presets-header">
+          <span class="presets-title">Строй гитары</span>
+          <button id="autoModeBtn" class="auto-chip active" type="button" title="Автоматическое хроматическое определение ноты и струны">
+            Авто-выбор струны
+          </button>
+        </div>
+
+        <!-- Переключатель популярных строев -->
+        <div class="preset-tabs" id="presetTabs" role="tablist" aria-label="Популярные строи"></div>
+
+        <!-- Целевые ноты струн от 6-й (басовой) до 1-й (тонкой) -->
+        <div class="strings-grid" id="stringsGrid" role="group" aria-label="Струны от 6-й до 1-й"></div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
