@@ -1,12 +1,10 @@
 /**
- * Аудио-движок хроматического гитарного тюнера (Web Audio API + YIN DSP)
- * Оптимизировано под iOS Safari (WebKit), PWA на экране «Домой», Android и ПК:
- * - Строго синхронная инициализация AudioContext и audioContext.resume() внутри клика пользователя
- * - Явная конфигурация navigator.audioSession.type = 'play-and-record' (iOS 17+)
- * - Замыкание графа через zeroGain (gain = 0) в audioContext.destination (защита от WebKit GC / заморозки AnalyserNode)
- * - Автоматическое обнаружение и восстановление оборванного микрофона (interrupted / track ended / zero-buffer watchdog)
- * - Полосовая фильтрация (40 Гц – 2600 Гц) + повышенная чувствительность для работы при autoGainControl: false
- * - Алгоритм YIN (48 Гц – 1000 Гц) с параболической интерполяцией и защитой от ошибок на октаву
+ * Аудио-движок хроматического гитарного тюнера (Web Audio API + YIN DSP) — v5
+ * - Масштабно-инвариантный YIN с адаптивным порогом шума (слышит даже очень тихие микрофоны до -88 dBFS при autoGainControl: false)
+ * - Всегда свежий AudioContext при новом запуске микрофона (устраняет немой буфер Safari после переподключения)
+ * - Автоматический фоллбэк с RAW-режима микрофона на стандартный режим ОС ({ audio: true }), если аудиодрайвер отдает нули в RAW
+ * - Ручной переключатель режима усиления ОС (RAW без шумодава / Стандартное усиление ОС)
+ * - Замыкание графа через zeroGain(0) в audioContext.destination
  */
 
 export const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
@@ -120,30 +118,37 @@ export function midiToNoteParts(midiInt) {
 }
 
 /**
- * Детектор основного тона методом YIN (de Cheveigné & Kawahara).
+ * Детектор основного тона методом YIN с адаптивным отслеживанием фонового шума.
+ * YIN математически инвариантен к громкости сигнала — поэтому мы не режем тихие микрофоны
+ * высоким фиксированным порогом RMS, а отсеиваем шум по периодичности (clarity) и адаптивному шумовому полу.
  */
 export class YinDetector {
-  constructor({ minFreq = 48, maxFreq = 1000, threshold = 0.16 } = {}) {
+  constructor({ minFreq = 48, maxFreq = 1000, threshold = 0.17 } = {}) {
     this.minFreq = minFreq;
     this.maxFreq = maxFreq;
     this.threshold = threshold;
     this.maxTauCapacity = 2200;
     this.diff = new Float32Array(this.maxTauCapacity);
     this.cmndf = new Float32Array(this.maxTauCapacity);
+    this.noiseFloor = 0.00005;
   }
 
-  detect(fullBuffer, sampleRate, rmsThreshold = 0.0018) {
+  resetNoiseFloor() {
+    this.noiseFloor = 0.00005;
+  }
+
+  detect(fullBuffer, sampleRate) {
     const tauMin = Math.max(2, Math.floor(sampleRate / this.maxFreq));
     const tauMax = Math.min(this.maxTauCapacity - 3, Math.ceil(sampleRate / this.minFreq));
 
-    const desiredWindow = Math.min(3072, fullBuffer.length - tauMax - 2);
+    const desiredWindow = Math.min(2560, fullBuffer.length - tauMax - 2);
     if (desiredWindow < 512) {
       return { frequency: null, rms: 0, peak: 0, clarity: 0 };
     }
 
     const startOffset = fullBuffer.length - (desiredWindow + tauMax + 2);
 
-    // 1. Вычисляем RMS и пиковую амплитуду сигнала с удалением DC offset
+    // 1. Вычисляем RMS и пик с удалением постоянной составляющей (DC offset)
     let mean = 0;
     const rmsLen = desiredWindow + tauMax;
     for (let i = 0; i < rmsLen; i++) {
@@ -162,7 +167,9 @@ export class YinDetector {
     }
     const rms = Math.sqrt(sumSquares / rmsLen);
 
-    if (rms < rmsThreshold) {
+    // Отсекаем только абсолютную цифровую тишину (-94 dBFS), чтобы слышать даже самые тихие микрофоны без AGC
+    if (rms < 0.00002) {
+      this.noiseFloor = Math.max(0.000015, this.noiseFloor * 0.95 + rms * 0.05);
       return { frequency: null, rms, peak, clarity: 0 };
     }
 
@@ -185,7 +192,7 @@ export class YinDetector {
       cmndf[tau] = runningSum > 0 ? (d * tau) / runningSum : 1;
     }
 
-    // 3. Абсолютный порог: первый локальный минимум ниже порога
+    // 3. Абсолютный порог YIN
     let tauEstimate = -1;
     for (let tau = tauMin; tau <= tauMax; tau++) {
       if (cmndf[tau] < this.threshold) {
@@ -197,9 +204,9 @@ export class YinDetector {
       }
     }
 
-    // Мягкий фоллбэк для тихих микрофонов (при autoGainControl: false) и затухающего сустейна
+    // Мягкий фоллбэк на затухающей струне или шумной комнате
     if (tauEstimate === -1) {
-      let minVal = 0.36;
+      let minVal = 0.38;
       for (let tau = tauMin + 1; tau < tauMax; tau++) {
         if (cmndf[tau] < minVal && cmndf[tau] <= cmndf[tau - 1] && cmndf[tau] <= cmndf[tau + 1]) {
           minVal = cmndf[tau];
@@ -208,7 +215,9 @@ export class YinDetector {
       }
     }
 
+    // Если сигнал апериодический (фоновый шум комнаты), обновляем оценку уровня шума
     if (tauEstimate === -1) {
+      this.noiseFloor = Math.min(0.015, this.noiseFloor * 0.92 + rms * 0.08);
       return { frequency: null, rms, peak, clarity: 0 };
     }
 
@@ -223,7 +232,7 @@ export class YinDetector {
           for (let t = lo; t <= hi; t++) {
             if (cmndf[t] < cmndf[bestSub]) bestSub = t;
           }
-          if (cmndf[bestSub] < cmndf[tauEstimate] * 0.44) {
+          if (cmndf[bestSub] < cmndf[tauEstimate] * 0.45) {
             tauEstimate = bestSub;
             break;
           }
@@ -233,7 +242,25 @@ export class YinDetector {
 
     const clarity = Math.max(0, Math.min(1, 1 - cmndf[tauEstimate]));
 
-    // 4. Параболическая интерполяция по симметричной разностной функции d(tau)
+    // Если периодичность слабая, обновляем шумовой пол
+    if (clarity < 0.54) {
+      this.noiseFloor = Math.min(0.015, this.noiseFloor * 0.94 + rms * 0.06);
+      return { frequency: null, rms, peak, clarity };
+    }
+
+    // Адаптивный гейт против тихого периодического гула сети 50 Гц / кулера в паузах:
+    // чистый тон (clarity >= 0.80) пропускаем от самых малых уровней, менее чистый — если он заметно выше шумового пола
+    const dynamicGate = Math.max(0.00003, this.noiseFloor * (clarity >= 0.80 ? 1.15 : 1.55));
+    if (rms < dynamicGate) {
+      return { frequency: null, rms, peak, clarity: 0 };
+    }
+
+    // Медленно опускаем noiseFloor, если сигнал вдруг оказался тише старого порога
+    if (rms < this.noiseFloor) {
+      this.noiseFloor = rms * 0.8;
+    }
+
+    // 4. Параболическая интерполяция по d(tau)
     let refinedTau = tauEstimate;
     if (tauEstimate > 1 && tauEstimate < tauMax) {
       const y0 = diff[tauEstimate - 1];
@@ -303,20 +330,20 @@ export class PitchTracker {
     }
 
     this.jumpCount = 0;
-    const alpha = diffCents > 14 ? 0.32 : 0.2;
+    const alpha = diffCents > 14 ? 0.34 : 0.22;
     this.emaFreq = this.emaFreq + alpha * (median - this.emaFreq);
     return this.emaFreq;
   }
 
   smoothCents(targetCents) {
     const clamped = Math.max(-50, Math.min(50, targetCents));
-    this.emaCents = this.emaCents + 0.25 * (clamped - this.emaCents);
+    this.emaCents = this.emaCents + 0.26 * (clamped - this.emaCents);
     return this.emaCents;
   }
 }
 
 /**
- * Главный контроллер Web Audio API + Wake Lock API + авто-восстановление потока.
+ * Главный контроллер Web Audio API + Wake Lock API + авто-фоллбэк драйвера микрофона.
  */
 export class TunerAudioController {
   constructor({ onAnalysis, onStateChange }) {
@@ -326,7 +353,6 @@ export class TunerAudioController {
     this.audioCtx = null;
     this.stream = null;
     this.source = null;
-    this.preGain = null;
     this.highpass = null;
     this.lowpass = null;
     this.analyser = null;
@@ -334,22 +360,20 @@ export class TunerAudioController {
     this.floatBuffer = null;
     this.byteBuffer = null;
 
-    this.detector = new YinDetector({ minFreq: 48, maxFreq: 1000, threshold: 0.16 });
+    this.detector = new YinDetector({ minFreq: 48, maxFreq: 1000, threshold: 0.17 });
     this.tracker = new PitchTracker();
 
     this.isRunning = false;
     this.isInterrupted = false;
+    // useOsAgc = false -> чистый RAW без шумодава Apple; true -> стандартный режим ОС с автоусилением (спасает тихие драйверы ПК/Android)
+    this.useOsAgc = false;
     this.selectedDeviceId = '';
     this.activeMicLabel = '';
     this.rafId = null;
-    // Повышенная чувствительность (0.0018 вместо 0.0075), так как autoGainControl отключен
-    this.rmsThreshold = 0.0018;
-    this.clarityThreshold = 0.56;
     this.wakeLock = null;
 
-    // Watchdog против «немого» буфера нулей в WebKit после сворачивания / переключения аудио
     this.zeroFramesCount = 0;
-    this.recoveryAttempted = false;
+    this.triedAgcFallback = false;
 
     this._onVisibilityChange = this._handleVisibilityChange.bind(this);
     document.addEventListener('visibilitychange', this._onVisibilityChange);
@@ -357,7 +381,6 @@ export class TunerAudioController {
   }
 
   _configureAudioSession() {
-    // iOS 17+ AudioSession API: разрешает одновременный захват микрофона и звук камертона
     if ('audioSession' in navigator && navigator.audioSession) {
       try {
         navigator.audioSession.type = 'play-and-record';
@@ -366,8 +389,8 @@ export class TunerAudioController {
   }
 
   /**
-   * КРИТИЧНО ДЛЯ iOS SAFARI:
-   * Вызывается СТРОГО СИНХРОННО в первой строке обработчика клика до любых await / getUserMedia.
+   * Синхронно создает / будит AudioContext внутри клика пользователя (без запуска буфера 22050 Гц до getUserMedia,
+   * чтобы не сбивать частоту дискретизации входного аудио-тракта iOS/Windows).
    */
   unlockAudioContextSync(forceFreshContext = false) {
     this._configureAudioSession();
@@ -399,17 +422,7 @@ export class TunerAudioController {
       });
     }
 
-    const resumePromise = this.audioCtx.resume();
-
-    try {
-      const silent = this.audioCtx.createBuffer(1, 1, 22050);
-      const src = this.audioCtx.createBufferSource();
-      src.buffer = silent;
-      src.connect(this.audioCtx.destination);
-      src.start(0);
-    } catch (_) {}
-
-    return resumePromise;
+    return this.audioCtx.resume();
   }
 
   isStreamHealthy() {
@@ -442,17 +455,43 @@ export class TunerAudioController {
         status,
         micLabel: this.activeMicLabel,
         deviceId: this.selectedDeviceId,
+        useOsAgc: this.useOsAgc,
         ...extra,
       });
     }
   }
 
+  _buildConstraints(deviceId, useOsAgc) {
+    const audio = useOsAgc
+      ? {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: true,
+        }
+      : {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        };
+    if (deviceId) {
+      audio.deviceId = { exact: deviceId };
+    }
+    return { audio };
+  }
+
   /**
-   * Полный запуск микрофона и анализатора (вызывается из обработчика клика по кнопке).
+   * Запуск микрофона и анализатора строго из обработчика клика пользователя.
+   * Всегда пересоздает чистый AudioContext (предотвращает залипание Safari после остановки/паузы).
    */
-  async startTunerFromGesture(deviceId = this.selectedDeviceId, forceFreshContext = false) {
-    // Шаг 1: Синхронная разблокировка AudioContext ДО любых await!
-    const initialResumePromise = this.unlockAudioContextSync(forceFreshContext);
+  async startTunerFromGesture(deviceId = this.selectedDeviceId) {
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this._cleanupStreamOnly();
+
+    // Всегда создаем свежий AudioContext синхронно внутри жеста клика
+    const initialResumePromise = this.unlockAudioContextSync(true);
 
     const isLocalhost =
       location.hostname === 'localhost' ||
@@ -471,27 +510,13 @@ export class TunerAudioController {
       throw err;
     }
 
-    if (this.rafId) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
-    this._cleanupStreamOnly();
-
     this.selectedDeviceId = deviceId || '';
 
-    const baseAudioConstraints = {
-      echoCancellation: false,
-      noiseSuppression: false,
-      autoGainControl: false,
-    };
-    if (this.selectedDeviceId) {
-      baseAudioConstraints.deviceId = { exact: this.selectedDeviceId };
-    }
-
-    // Шаг 2: Запрос микрофона с каскадным фоллбэком констрейнтов
     let stream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: baseAudioConstraints });
+      stream = await navigator.mediaDevices.getUserMedia(
+        this._buildConstraints(this.selectedDeviceId, this.useOsAgc)
+      );
     } catch (err) {
       const isConstraintErr =
         err &&
@@ -501,13 +526,9 @@ export class TunerAudioController {
       if (isConstraintErr) {
         this.selectedDeviceId = '';
         try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-            },
-          });
+          stream = await navigator.mediaDevices.getUserMedia(
+            this._buildConstraints('', this.useOsAgc)
+          );
         } catch (_) {
           stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         }
@@ -519,7 +540,7 @@ export class TunerAudioController {
     try {
       await initialResumePromise;
     } catch (_) {}
-    if (this.audioCtx.state !== 'running') {
+    if (this.audioCtx && this.audioCtx.state !== 'running') {
       try {
         await this.audioCtx.resume();
       } catch (_) {}
@@ -527,9 +548,10 @@ export class TunerAudioController {
 
     this._buildAudioGraph(stream);
 
+    this.detector.resetNoiseFloor();
     this.tracker.reset();
     this.zeroFramesCount = 0;
-    this.recoveryAttempted = false;
+    this.triedAgcFallback = false;
     this.isRunning = true;
     this.isInterrupted = false;
 
@@ -542,6 +564,13 @@ export class TunerAudioController {
       fftSize: this.analyser.fftSize,
       micLabel: this.activeMicLabel,
     };
+  }
+
+  async setOsAgcMode(enableAgc) {
+    this.useOsAgc = Boolean(enableAgc);
+    if (this.isRunning) {
+      await this.startTunerFromGesture(this.selectedDeviceId);
+    }
   }
 
   _buildAudioGraph(stream) {
@@ -569,37 +598,26 @@ export class TunerAudioController {
 
     this.source = this.audioCtx.createMediaStreamSource(stream);
 
-    // Программное предусиление x2.2 компенсирует тихий вход при отключенном autoGainControl,
-    // не искажая форму волны и периодичность для YIN
-    this.preGain = this.audioCtx.createGain();
-    this.preGain.gain.value = 2.2;
-
-    // Полосовой фильтр гитарного диапазона:
-    // Highpass 40 Гц (убирает гул рук/стола, сохраняя Drop C = 65.4 Гц)
+    // Полосовой фильтр гитарного диапазона (40 Гц – 2800 Гц)
     this.highpass = this.audioCtx.createBiquadFilter();
     this.highpass.type = 'highpass';
     this.highpass.frequency.value = 40;
     this.highpass.Q.value = 0.707;
 
-    // Lowpass 2600 Гц (отсекает высокочастотный шип комнаты/микрофона, резко повышая точность YIN)
     this.lowpass = this.audioCtx.createBiquadFilter();
     this.lowpass.type = 'lowpass';
-    this.lowpass.frequency.value = 2600;
+    this.lowpass.frequency.value = 2800;
     this.lowpass.Q.value = 0.707;
 
     this.analyser = this.audioCtx.createAnalyser();
     this.analyser.fftSize = 8192;
     this.analyser.smoothingTimeConstant = 0;
 
-    // КРИТИЧНО ДЛЯ WEBKIT / iOS SAFARI:
-    // Замыкаем AnalyserNode через нулевой GainNode в audioCtx.destination!
-    // Без этого WebKit может перестать прокачивать сэмплы через граф (буфер из одних нулей)
-    // без какого-либо звука в динамиках (gain = 0).
+    // Замыкаем граф в destination через нулевой гейн (защита от заморозки AnalyserNode в WebKit)
     this.zeroGain = this.audioCtx.createGain();
     this.zeroGain.gain.value = 0;
 
-    this.source.connect(this.preGain);
-    this.preGain.connect(this.highpass);
+    this.source.connect(this.highpass);
     this.highpass.connect(this.lowpass);
     this.lowpass.connect(this.analyser);
     this.analyser.connect(this.zeroGain);
@@ -619,13 +637,19 @@ export class TunerAudioController {
       this.rafId = null;
     }
     this._cleanupStreamOnly();
+    if (this.audioCtx) {
+      try {
+        this.audioCtx.close();
+      } catch (_) {}
+      this.audioCtx = null;
+    }
     this.releaseWakeLock();
     this.tracker.reset();
     this._notifyState('stopped');
   }
 
   _cleanupStreamOnly() {
-    for (const nodeName of ['source', 'preGain', 'highpass', 'lowpass', 'analyser', 'zeroGain']) {
+    for (const nodeName of ['source', 'highpass', 'lowpass', 'analyser', 'zeroGain']) {
       const node = this[nodeName];
       if (node) {
         try {
@@ -658,7 +682,6 @@ export class TunerAudioController {
   _loop() {
     if (!this.isRunning || !this.analyser || !this.audioCtx) return;
 
-    // В iOS WebKit статус бывает 'interrupted' (не только 'suspended'!)
     if (this.audioCtx.state !== 'running') {
       this.audioCtx.resume().catch(() => {});
     }
@@ -674,28 +697,28 @@ export class TunerAudioController {
     this._readTimeDomainData();
 
     const actualSampleRate = this.audioCtx.sampleRate;
-    const raw = this.detector.detect(this.floatBuffer, actualSampleRate, this.rmsThreshold);
+    const raw = this.detector.detect(this.floatBuffer, actualSampleRate);
 
-    // Watchdog: у реального живого микрофона peak никогда не равен строго 0.0 более 90 кадров подряд
+    // Если драйвер аудиокарты в RAW-режиме выдает абсолютные нули дольше 2.2 сек (135 кадров),
+    // автоматически переключаемся на стандартный поток ОС ({ audio: true }) с автоусилением!
     if (raw.peak === 0) {
       this.zeroFramesCount += 1;
-      if (this.zeroFramesCount === 100 && !this.recoveryAttempted) {
-        this.recoveryAttempted = true;
-        this._attemptSilentRecovery();
-      } else if (this.zeroFramesCount >= 180 && !this.isInterrupted) {
-        this._notifyState('interrupted', { reason: 'silent_stream' });
+      if (this.zeroFramesCount === 135 && !this.triedAgcFallback) {
+        this.triedAgcFallback = true;
+        this._fallbackToStandardOsStream();
+      } else if (this.zeroFramesCount >= 240 && !this.isInterrupted) {
+        this._notifyState('interrupted', { reason: 'silent_driver' });
       }
     } else {
-      if (this.zeroFramesCount >= 100 || this.isInterrupted) {
+      if (this.isInterrupted) {
         this.isInterrupted = false;
         this._notifyState('running');
       }
       this.zeroFramesCount = 0;
-      this.recoveryAttempted = false;
     }
 
     let smoothedFreq = null;
-    if (raw.frequency !== null && raw.clarity >= this.clarityThreshold) {
+    if (raw.frequency !== null) {
       smoothedFreq = this.tracker.updateFrequency(raw.frequency);
     }
 
@@ -714,33 +737,26 @@ export class TunerAudioController {
     this.rafId = requestAnimationFrame(() => this._loop());
   }
 
-  async _attemptSilentRecovery() {
+  async _fallbackToStandardOsStream() {
     if (!this.isRunning || document.visibilityState !== 'visible') return;
     try {
       if (this.audioCtx && this.audioCtx.state !== 'running') {
         await this.audioCtx.resume();
       }
-      if (!this.isStreamHealthy() || this.zeroFramesCount >= 100) {
-        const constraints = {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        };
-        if (this.selectedDeviceId) {
-          constraints.deviceId = { ideal: this.selectedDeviceId };
-        }
-        const freshStream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
-        if (!this.isRunning) {
-          freshStream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        this._cleanupStreamOnly();
-        this._buildAudioGraph(freshStream);
-        this.zeroFramesCount = 0;
-        if (this.audioCtx.state === 'running') {
-          this._notifyState('running');
-        }
+      const audio = this.selectedDeviceId
+        ? { deviceId: { ideal: this.selectedDeviceId } }
+        : true;
+      const fallbackStream = await navigator.mediaDevices.getUserMedia({ audio });
+      if (!this.isRunning) {
+        fallbackStream.getTracks().forEach((t) => t.stop());
+        return;
       }
+      this.useOsAgc = true;
+      this._cleanupStreamOnly();
+      this._buildAudioGraph(fallbackStream);
+      this.detector.resetNoiseFloor();
+      this.zeroFramesCount = 0;
+      this._notifyState('running', { autoSwitchedToAgc: true });
     } catch (_) {
       this._notifyState('interrupted');
     }
@@ -749,7 +765,7 @@ export class TunerAudioController {
   _handleInterruptedStream() {
     this._notifyState('interrupted');
     if (document.visibilityState === 'visible') {
-      this._attemptSilentRecovery();
+      this._fallbackToStandardOsStream();
     }
   }
 
@@ -781,13 +797,12 @@ export class TunerAudioController {
   _handleVisibilityChange() {
     if (document.visibilityState === 'visible' && this.isRunning) {
       this.requestWakeLock();
-      this._attemptSilentRecovery();
+      if (!this.isStreamHealthy() || (this.audioCtx && this.audioCtx.state !== 'running')) {
+        this._handleInterruptedStream();
+      }
     }
   }
 
-  /**
-   * Воспроизведение эталонного тембра гитарной струны при клике на струну в пресете.
-   */
   playReferenceString(freq, duration = 2.0) {
     this.unlockAudioContextSync(false);
     const ctx = this.audioCtx;

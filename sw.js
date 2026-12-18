@@ -1,10 +1,10 @@
-const CACHE_NAME = 'guitar-tuner-pwa-v4';
+const CACHE_NAME = 'guitar-tuner-pwa-v5';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css',
-  './app.js',
-  './audio-engine.js',
+  './styles.css?v=5',
+  './app.js?v=5',
+  './audio-engine.js?v=5',
   './manifest.json',
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',
@@ -13,7 +13,18 @@ const ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)).then(() => self.skipWaiting())
+    caches
+      .open(CACHE_NAME)
+      .then((cache) =>
+        Promise.all(
+          ASSETS.map((url) =>
+            fetch(url, { cache: 'no-cache' }).then((res) => {
+              if (res.ok) return cache.put(url, res);
+            })
+          )
+        )
+      )
+      .then(() => self.skipWaiting())
   );
 });
 
@@ -28,11 +39,11 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Network-first с мгновенным офлайн-фоллбэком в кэш PWA
+// Network-first с обходом 10-минутного браузерного кэша GitHub Pages (cache: 'no-cache') + офлайн-резерв
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: 'no-cache' })
       .then((response) => {
         if (response && response.status === 200 && response.type === 'basic') {
           const clone = response.clone();
@@ -40,6 +51,6 @@ self.addEventListener('fetch', (event) => {
         }
         return response;
       })
-      .catch(() => caches.match(event.request))
+      .catch(() => caches.match(event.request, { ignoreSearch: true }))
   );
 });

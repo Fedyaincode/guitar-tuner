@@ -21,7 +21,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
 
   <title>Хроматический Гитарный Тюнер</title>
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=5" />
 </head>
 <body>
   <div class="app-frame">
@@ -117,10 +117,20 @@
         </button>
       </header>
 
-      <!-- Выбор микрофона (показывается, если подключены Bluetooth-наушники / несколько входов) -->
-      <div id="micSelectWrap" class="mic-select-wrap hidden">
+      <!-- Панель микрофона: выбор входа + переключатель авто-усиления ОС для тихих микрофонов -->
+      <div id="micSelectWrap" class="mic-select-wrap">
         <label for="micSelect" class="mic-select-label">Вход:</label>
-        <select id="micSelect" class="mic-select" aria-label="Выбор микрофона"></select>
+        <select id="micSelect" class="mic-select" aria-label="Выбор микрофона">
+          <option value="">Микрофон по умолчанию</option>
+        </select>
+        <button
+          id="agcToggleBtn"
+          class="agc-pill-btn"
+          type="button"
+          title="Включить системное автоусиление микрофона (помогает, если микрофон слишком тихий)"
+        >
+          Усиление: Выкл
+        </button>
       </div>
 
       <!-- Кнопка быстрого перезапуска микрофона после сворачивания iOS / паузы -->
@@ -211,6 +221,6 @@
     </main>
   </div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module" src="./app.js?v=5"></script>
 </body>
 </html>

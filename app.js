@@ -5,7 +5,7 @@ import {
   freqToMidi,
   calcCents,
   midiToNoteParts,
-} from './audio-engine.js';
+} from './audio-engine.js?v=5';
 
 // ==================== СОСТОЯНИЕ ПРИЛОЖЕНИЯ ====================
 const state = {
@@ -42,6 +42,7 @@ const toggleMicTopBtn = document.getElementById('toggleMicTopBtn');
 const micStateLabel = document.getElementById('micStateLabel');
 const micSelectWrap = document.getElementById('micSelectWrap');
 const micSelect = document.getElementById('micSelect');
+const agcToggleBtn = document.getElementById('agcToggleBtn');
 const resumeMicBtn = document.getElementById('resumeMicBtn');
 const inlineAlert = document.getElementById('inlineAlert');
 
@@ -78,7 +79,14 @@ const audioController = new TunerAudioController({
   onStateChange: handleAudioStateChange,
 });
 
+function syncAgcButton() {
+  const on = audioController.useOsAgc;
+  agcToggleBtn.classList.toggle('active', on);
+  agcToggleBtn.textContent = on ? 'Усиление: Вкл' : 'Усиление: Выкл';
+}
+
 function handleAudioStateChange({ status }) {
+  syncAgcButton();
   if (status === 'interrupted') {
     toggleMicTopBtn.classList.remove('active');
     toggleMicTopBtn.classList.add('stopped');
@@ -90,6 +98,7 @@ function handleAudioStateChange({ status }) {
   } else if (status === 'running') {
     resumeMicBtn.classList.add('hidden');
     inlineAlert.classList.add('hidden');
+    micSelectWrap.classList.remove('hidden');
     syncMicTopButton();
     refreshMicDeviceList();
   } else if (status === 'stopped') {
@@ -100,27 +109,28 @@ function handleAudioStateChange({ status }) {
 
 async function refreshMicDeviceList() {
   const devices = await audioController.getAudioInputDevices();
-  // Показываем селектор входа, если в системе больше 1 микрофона (например, подключены AirPods / гарнитура)
-  if (devices.length <= 1) {
-    micSelectWrap.classList.add('hidden');
-    return;
-  }
-
-  const activeTrackId = audioController.stream?.getAudioTracks()?.[0]?.getSettings?.()?.deviceId || '';
+  const activeTrack = audioController.stream?.getAudioTracks()?.[0];
+  const activeTrackId = activeTrack?.getSettings?.()?.deviceId || '';
   const currentId = audioController.selectedDeviceId || activeTrackId;
 
   micSelect.innerHTML = '';
+  if (!devices.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = activeTrack?.label || 'Микрофон по умолчанию';
+    micSelect.appendChild(opt);
+    return;
+  }
+
   devices.forEach((dev, idx) => {
     const opt = document.createElement('option');
     opt.value = dev.deviceId;
-    opt.textContent = dev.label || `Микрофон ${idx + 1}`;
+    opt.textContent = dev.label || (idx === 0 ? activeTrack?.label || 'Микрофон 1' : `Микрофон ${idx + 1}`);
     if (dev.deviceId === currentId) {
       opt.selected = true;
     }
     micSelect.appendChild(opt);
   });
-
-  micSelectWrap.classList.remove('hidden');
 }
 
 if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
@@ -134,10 +144,23 @@ if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener ===
 micSelect.addEventListener('change', async () => {
   const nextDeviceId = micSelect.value;
   try {
-    await audioController.startTunerFromGesture(nextDeviceId, false);
+    await audioController.startTunerFromGesture(nextDeviceId);
     resetMeterToIdle();
   } catch (err) {
     explainMicrophoneError(err);
+  }
+});
+
+agcToggleBtn.addEventListener('click', async () => {
+  agcToggleBtn.disabled = true;
+  try {
+    await audioController.setOsAgcMode(!audioController.useOsAgc);
+    syncAgcButton();
+    resetMeterToIdle();
+  } catch (err) {
+    explainMicrophoneError(err);
+  } finally {
+    agcToggleBtn.disabled = false;
   }
 });
 
@@ -340,10 +363,10 @@ function updateStringModeUI() {
 
 // ==================== ОБРАБОТКА ПОТОКА ЧАСТОТЫ (DSP -> UI) ====================
 function handleAudioFrame({ frequency, rms, timestamp }) {
-  // Логарифмическая (дБ) шкала уровня сигнала (-62 дБ .. -12 дБ -> 0..100%),
-  // чтобы даже тихий щипок струны без autoGainControl был четко виден на индикаторе
-  const db = 20 * Math.log10(Math.max(rms, 0.00001));
-  const rmsPercent = Math.min(100, Math.max(0, ((db + 62) / 50) * 100));
+  // Широкая логарифмическая (дБ) шкала (-85 дБ .. -15 дБ -> 0..100%),
+  // чтобы даже очень тихий микрофон без autoGainControl давал заметное движение полоски «Сигнал»
+  const db = 20 * Math.log10(Math.max(rms, 0.000005));
+  const rmsPercent = Math.min(100, Math.max(0, ((db + 85) / 70) * 100));
   rmsFill.style.width = `${rmsPercent.toFixed(1)}%`;
 
   if (frequency !== null) {
@@ -647,7 +670,7 @@ startTunerBtn.addEventListener('click', async () => {
   startBtnText.textContent = 'Подключение микрофона…';
 
   try {
-    await audioController.startTunerFromGesture('', false);
+    await audioController.startTunerFromGesture('');
     startScreen.classList.add('hidden');
     tunerScreen.classList.remove('hidden');
     inlineAlert.classList.add('hidden');
@@ -668,7 +691,7 @@ startTunerBtn.addEventListener('click', async () => {
 resumeMicBtn.addEventListener('click', async () => {
   resumeMicBtn.disabled = true;
   try {
-    await audioController.startTunerFromGesture(audioController.selectedDeviceId, true);
+    await audioController.startTunerFromGesture(audioController.selectedDeviceId);
     resumeMicBtn.classList.add('hidden');
     syncMicTopButton();
     resetMeterToIdle();
@@ -700,16 +723,13 @@ toggleMicTopBtn.addEventListener('click', async () => {
   if (audioController.isRunning && !audioController.isInterrupted) {
     audioController.stopTuner();
     rmsFill.style.width = '0%';
-    micSelectWrap.classList.add('hidden');
     syncMicTopButton();
     resetMeterToIdle();
     return;
   }
 
-  // Если поток был прерван iOS или выключен — пересоздаем свежий AudioContext и микрофон
-  const forceFresh = audioController.isInterrupted;
   try {
-    await audioController.startTunerFromGesture(audioController.selectedDeviceId, forceFresh);
+    await audioController.startTunerFromGesture(audioController.selectedDeviceId);
     inlineAlert.classList.add('hidden');
     resumeMicBtn.classList.add('hidden');
     syncMicTopButton();
@@ -774,11 +794,17 @@ renderStrings();
 updateStringModeUI();
 
 if ('serviceWorker' in navigator) {
+  let refreshing = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!refreshing && !audioController.isRunning) {
+      refreshing = true;
+      location.reload();
+    }
+  });
   window.addEventListener('load', () => {
     navigator.serviceWorker
-      .register('./sw.js')
+      .register('./sw.js?v=5')
       .then((reg) => {
-        // Принудительно проверяем свежую версию Service Worker при каждом запуске PWA
         reg.update().catch(() => {});
       })
       .catch(() => {});
