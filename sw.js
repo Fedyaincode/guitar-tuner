@@ -1,4 +1,4 @@
-const CACHE_NAME = 'guitar-tuner-pwa-v3';
+const CACHE_NAME = 'guitar-tuner-pwa-v4';
 const ASSETS = [
   './',
   './index.html',

@@ -117,7 +117,18 @@
         </button>
       </header>
 
-      <!-- Всплывающее предупреждение на главном экране (если нужно включить микрофон) -->
+      <!-- Выбор микрофона (показывается, если подключены Bluetooth-наушники / несколько входов) -->
+      <div id="micSelectWrap" class="mic-select-wrap hidden">
+        <label for="micSelect" class="mic-select-label">Вход:</label>
+        <select id="micSelect" class="mic-select" aria-label="Выбор микрофона"></select>
+      </div>
+
+      <!-- Кнопка быстрого перезапуска микрофона после сворачивания iOS / паузы -->
+      <button id="resumeMicBtn" class="resume-mic-btn hidden" type="button">
+        🔄 Микрофон приостановлен — нажмите, чтобы возобновить
+      </button>
+
+      <!-- Всплывающее предупреждение на главном экране (режим камертона без микрофона) -->
       <div id="inlineAlert" class="inline-alert hidden" role="status"></div>
 
       <!-- Центральный блок: дуговая шкала, огромная нота, бегунок центов и частоты -->

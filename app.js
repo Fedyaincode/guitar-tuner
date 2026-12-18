@@ -13,9 +13,8 @@ const state = {
   lockedStringNum: null, // null = автоматическое хроматическое определение
   a4: 440,
   playRefTone: true,
-  tunedStrings: new Set(), // номера настроенных струн в текущем строе
+  tunedStrings: new Set(),
 
-  // Текущие отображаемые параметры
   hasActivePitch: false,
   lastPitchAt: 0,
   inTuneSince: 0,
@@ -25,7 +24,7 @@ const state = {
   activeStringNum: null,
 };
 
-const HOLD_MS = 1450; // удержание последних показаний после затухания струны
+const HOLD_MS = 1450;
 
 // ==================== DOM-ЭЛЕМЕНТЫ ====================
 const startScreen = document.getElementById('startScreen');
@@ -41,6 +40,9 @@ const errorSteps = document.getElementById('errorSteps');
 
 const toggleMicTopBtn = document.getElementById('toggleMicTopBtn');
 const micStateLabel = document.getElementById('micStateLabel');
+const micSelectWrap = document.getElementById('micSelectWrap');
+const micSelect = document.getElementById('micSelect');
+const resumeMicBtn = document.getElementById('resumeMicBtn');
 const inlineAlert = document.getElementById('inlineAlert');
 
 const a4DecBtn = document.getElementById('a4DecBtn');
@@ -73,6 +75,70 @@ const stringsGrid = document.getElementById('stringsGrid');
 // ==================== КОНТРОЛЛЕР АУДИО ====================
 const audioController = new TunerAudioController({
   onAnalysis: handleAudioFrame,
+  onStateChange: handleAudioStateChange,
+});
+
+function handleAudioStateChange({ status }) {
+  if (status === 'interrupted') {
+    toggleMicTopBtn.classList.remove('active');
+    toggleMicTopBtn.classList.add('stopped');
+    micStateLabel.textContent = 'Пауза';
+    resumeMicBtn.classList.remove('hidden');
+    if (!state.hasActivePitch) {
+      hintAction.textContent = 'Нажмите жёлтую кнопку выше для возобновления';
+    }
+  } else if (status === 'running') {
+    resumeMicBtn.classList.add('hidden');
+    inlineAlert.classList.add('hidden');
+    syncMicTopButton();
+    refreshMicDeviceList();
+  } else if (status === 'stopped') {
+    resumeMicBtn.classList.add('hidden');
+    syncMicTopButton();
+  }
+}
+
+async function refreshMicDeviceList() {
+  const devices = await audioController.getAudioInputDevices();
+  // Показываем селектор входа, если в системе больше 1 микрофона (например, подключены AirPods / гарнитура)
+  if (devices.length <= 1) {
+    micSelectWrap.classList.add('hidden');
+    return;
+  }
+
+  const activeTrackId = audioController.stream?.getAudioTracks()?.[0]?.getSettings?.()?.deviceId || '';
+  const currentId = audioController.selectedDeviceId || activeTrackId;
+
+  micSelect.innerHTML = '';
+  devices.forEach((dev, idx) => {
+    const opt = document.createElement('option');
+    opt.value = dev.deviceId;
+    opt.textContent = dev.label || `Микрофон ${idx + 1}`;
+    if (dev.deviceId === currentId) {
+      opt.selected = true;
+    }
+    micSelect.appendChild(opt);
+  });
+
+  micSelectWrap.classList.remove('hidden');
+}
+
+if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
+  navigator.mediaDevices.addEventListener('devicechange', () => {
+    if (audioController.isRunning) {
+      refreshMicDeviceList();
+    }
+  });
+}
+
+micSelect.addEventListener('change', async () => {
+  const nextDeviceId = micSelect.value;
+  try {
+    await audioController.startTunerFromGesture(nextDeviceId, false);
+    resetMeterToIdle();
+  } catch (err) {
+    explainMicrophoneError(err);
+  }
 });
 
 // ==================== ПРОВЕРКА HTTPS И ОШИБОК НА РУССКОМ ЯЗЫКЕ ====================
@@ -108,8 +174,8 @@ function explainMicrophoneError(err) {
       'Требуется защищенное соединение HTTPS',
       'Браузеры (особенно iOS Safari и Chrome) блокируют доступ к микрофону на страницах, открытых по обычному HTTP.',
       [
-        'Откройте приложение по защищенному адресу https://... (например, через задеплоенный хостинг, Cloudflare Tunnel или ngrok).',
-        'При локальной разработке на компьютере открывайте именно http://localhost (не локальный IP-адрес).',
+        'Откройте приложение по защищенному адресу https://... (например, через GitHub Pages).',
+        'При локальной разработке на компьютере открывайте именно http://localhost.',
       ]
     );
     return;
@@ -144,9 +210,7 @@ function explainMicrophoneError(err) {
     showRussianError(
       'Микрофон занят другим приложением',
       'Аудиовход сейчас монопольно используется другой программой или звонком.',
-      [
-        'Закройте другие приложения записи звука или видеозвонков и попробуйте снова.',
-      ]
+      ['Закройте другие приложения записи звука или видеозвонков и попробуйте снова.']
     );
     return;
   }
@@ -161,7 +225,6 @@ function explainMicrophoneError(err) {
   );
 }
 
-// Проверяем HTTPS сразу при загрузке стартового экрана
 if (!window.isSecureContext && !isLocalhostOrigin()) {
   explainMicrophoneError({ code: 'INSECURE_CONTEXT' });
 }
@@ -217,7 +280,6 @@ function renderStrings() {
     `;
 
     btn.addEventListener('click', () => {
-      // При клике можно услышать эталонную ноту и зафиксировать струну (повторный клик снимает фиксацию)
       if (state.playRefTone) {
         try {
           audioController.playReferenceString(hz);
@@ -278,8 +340,10 @@ function updateStringModeUI() {
 
 // ==================== ОБРАБОТКА ПОТОКА ЧАСТОТЫ (DSP -> UI) ====================
 function handleAudioFrame({ frequency, rms, timestamp }) {
-  // Индикатор громкости входного сигнала микрофона
-  const rmsPercent = Math.min(100, Math.max(0, (rms / 0.12) * 100));
+  // Логарифмическая (дБ) шкала уровня сигнала (-62 дБ .. -12 дБ -> 0..100%),
+  // чтобы даже тихий щипок струны без autoGainControl был четко виден на индикаторе
+  const db = 20 * Math.log10(Math.max(rms, 0.00001));
+  const rmsPercent = Math.min(100, Math.max(0, ((db + 62) / 50) * 100));
   rmsFill.style.width = `${rmsPercent.toFixed(1)}%`;
 
   if (frequency !== null) {
@@ -294,11 +358,9 @@ function handleAudioFrame({ frequency, rms, timestamp }) {
     let matchedString = null;
 
     if (state.lockedStringNum !== null) {
-      // Ручной выбор конкретной струны из пресета
       matchedString = preset.strings.find((s) => s.num === state.lockedStringNum) || null;
       targetMidi = matchedString ? matchedString.midi : Math.round(midiFloat);
     } else {
-      // Хроматическое определение ближайшей полутоновой ноты + подсветка ближайшей струны строя
       targetMidi = Math.round(midiFloat);
 
       let minSemitoneDist = Infinity;
@@ -318,7 +380,6 @@ function handleAudioFrame({ frequency, rms, timestamp }) {
     state.rawCents = rawCents;
     state.displayCents = smoothedCents;
 
-    // Цветовая зона с точностью ±3 cents по спецификации
     const absCents = Math.abs(rawCents);
     let zone = 'danger';
     if (absCents <= 3) {
@@ -336,7 +397,6 @@ function handleAudioFrame({ frequency, rms, timestamp }) {
     currentFreqText.textContent = `${frequency.toFixed(1)} Гц`;
     targetFreqText.textContent = `${targetFreq.toFixed(2)} Гц`;
 
-    // Подпись струны в верхней пилюле
     if (state.lockedStringNum !== null && matchedString) {
       state.activeStringNum = matchedString.num;
       stringMatchPill.textContent = `Фиксация: ${matchedString.num}-я струна (${matchedString.name})`;
@@ -352,12 +412,7 @@ function handleAudioFrame({ frequency, rms, timestamp }) {
       stringMatchPill.textContent = `Хроматический режим · ${noteInfo.fullName}`;
     }
 
-    // Отметка струны как настроенной при удержании в пределах ±3 cents >= 420 мс
-    if (
-      zone === 'tuned' &&
-      matchedString &&
-      targetMidi === matchedString.midi
-    ) {
+    if (zone === 'tuned' && matchedString && targetMidi === matchedString.midi) {
       if (state.inTuneSince === 0) {
         state.inTuneSince = timestamp;
       } else if (timestamp - state.inTuneSince >= 420) {
@@ -367,7 +422,6 @@ function handleAudioFrame({ frequency, rms, timestamp }) {
       state.inTuneSince = 0;
     }
 
-    // Текст подсказки и центов
     const sign = rawCents > 0.05 ? '+' : '';
     const clampedTextCents = Math.max(-99, Math.min(99, rawCents));
     centsReadout.textContent = `${sign}${clampedTextCents.toFixed(1)} cents`;
@@ -388,7 +442,6 @@ function handleAudioFrame({ frequency, rms, timestamp }) {
     return;
   }
 
-  // Обработка тишины / плавного затухания после щипка струны
   const elapsed = timestamp - state.lastPitchAt;
   if (state.hasActivePitch && elapsed < HOLD_MS) {
     meterCard.classList.add('fading');
@@ -396,7 +449,6 @@ function handleAudioFrame({ frequency, rms, timestamp }) {
   } else if (state.hasActivePitch && elapsed >= HOLD_MS) {
     resetMeterToIdle();
   } else {
-    // Мягкий возврат стрелки к 0 в режиме ожидания
     state.displayCents *= 0.85;
     if (Math.abs(state.displayCents) < 0.1) state.displayCents = 0;
     drawArcGauge(state.displayCents, 'idle', false);
@@ -405,7 +457,7 @@ function handleAudioFrame({ frequency, rms, timestamp }) {
 
 function updateLinearBar(cents) {
   const clamped = Math.max(-50, Math.min(50, cents));
-  const pct = 50 + clamped; // 0..100%
+  const pct = 50 + clamped;
   linearThumb.style.left = `${pct}%`;
 
   if (clamped >= 0) {
@@ -428,9 +480,13 @@ function resetMeterToIdle() {
   tuningHintPill.dataset.zone = 'idle';
 
   centsReadout.textContent = '0.0 cents';
-  hintAction.textContent = audioController.isRunning
-    ? 'Ожидание звука струны…'
-    : 'Микрофон остановлен';
+  if (audioController.isInterrupted) {
+    hintAction.textContent = 'Нажмите жёлтую кнопку выше для возобновления';
+  } else {
+    hintAction.textContent = audioController.isRunning
+      ? 'Ожидание звука струны…'
+      : 'Микрофон остановлен';
+  }
   currentFreqText.textContent = '— Гц';
 
   if (state.lockedStringNum === null) {
@@ -459,7 +515,10 @@ function drawArcGauge(cents, zone, active) {
   const cssWidth = arcCanvas.clientWidth || 400;
   const cssHeight = Math.round(cssWidth * 0.48);
 
-  if (arcCanvas.width !== Math.round(cssWidth * dpr) || arcCanvas.height !== Math.round(cssHeight * dpr)) {
+  if (
+    arcCanvas.width !== Math.round(cssWidth * dpr) ||
+    arcCanvas.height !== Math.round(cssHeight * dpr)
+  ) {
     arcCanvas.width = Math.round(cssWidth * dpr);
     arcCanvas.height = Math.round(cssHeight * dpr);
   }
@@ -473,7 +532,6 @@ function drawArcGauge(cents, zone, active) {
   const cy = cssHeight - 10;
   const radius = Math.min(cssWidth * 0.38, cssHeight - 38);
 
-  // Углы дуги: от -65° до +65° относительно вертикали (-90° = строго вверх = 0 cents)
   const maxAngleDeg = 64;
   const degToRad = (deg) => ((deg - 90) * Math.PI) / 180;
 
@@ -494,7 +552,7 @@ function drawArcGauge(cents, zone, active) {
   ctx.lineCap = 'butt';
   ctx.stroke();
 
-  // 3. Активный шлейф отклонения от 0 до текущего значения cents
+  // 3. Активный шлейф отклонения
   const clamped = Math.max(-50, Math.min(50, cents));
   const currentDeg = (clamped / 50) * maxAngleDeg;
   const activeColor = getZoneHex(zone);
@@ -564,9 +622,14 @@ function drawArcGauge(cents, zone, active) {
   ctx.lineCap = 'round';
   ctx.stroke();
 
-  // Светящаяся точка на конце стрелки
   ctx.beginPath();
-  ctx.arc(cx + Math.cos(needleRad) * radius, cy + Math.sin(needleRad) * radius, 6.5, 0, Math.PI * 2);
+  ctx.arc(
+    cx + Math.cos(needleRad) * radius,
+    cy + Math.sin(needleRad) * radius,
+    6.5,
+    0,
+    Math.PI * 2
+  );
   ctx.fillStyle = active ? '#ffffff' : '#64748b';
   ctx.fill();
   ctx.lineWidth = 2.5;
@@ -578,20 +641,20 @@ function drawArcGauge(cents, zone, active) {
 
 // ==================== ОБРАБОТЧИКИ СОБЫТИЙ И iOS SAFARI GESTURE UNLOCK ====================
 
-// КРИТИЧНО ДЛЯ iOS: startTunerFromGesture() вызывает unlockAudioContextSync() синхронно в первой строке!
 startTunerBtn.addEventListener('click', async () => {
   hideError();
   startTunerBtn.disabled = true;
   startBtnText.textContent = 'Подключение микрофона…';
 
   try {
-    await audioController.startTunerFromGesture();
+    await audioController.startTunerFromGesture('', false);
     startScreen.classList.add('hidden');
     tunerScreen.classList.remove('hidden');
     inlineAlert.classList.add('hidden');
+    resumeMicBtn.classList.add('hidden');
     syncMicTopButton();
     resetMeterToIdle();
-    // Перерисовать шкалу после появления контейнера в DOM
+    await refreshMicDeviceList();
     requestAnimationFrame(() => drawArcGauge(0, 'idle', false));
   } catch (err) {
     explainMicrophoneError(err);
@@ -601,10 +664,27 @@ startTunerBtn.addEventListener('click', async () => {
   }
 });
 
-// Режим камертона без микрофона (также синхронно разблокирует AudioContext для звука на iPhone)
+// Мгновенное пересоздание аудио-контекста и микрофона в один тап после паузы iOS
+resumeMicBtn.addEventListener('click', async () => {
+  resumeMicBtn.disabled = true;
+  try {
+    await audioController.startTunerFromGesture(audioController.selectedDeviceId, true);
+    resumeMicBtn.classList.add('hidden');
+    syncMicTopButton();
+    resetMeterToIdle();
+    await refreshMicDeviceList();
+  } catch (err) {
+    tunerScreen.classList.add('hidden');
+    startScreen.classList.remove('hidden');
+    explainMicrophoneError(err);
+  } finally {
+    resumeMicBtn.disabled = false;
+  }
+});
+
 previewModeBtn.addEventListener('click', () => {
   try {
-    audioController.unlockAudioContextSync();
+    audioController.unlockAudioContextSync(false);
   } catch (_) {}
   startScreen.classList.add('hidden');
   tunerScreen.classList.remove('hidden');
@@ -616,24 +696,26 @@ previewModeBtn.addEventListener('click', () => {
   requestAnimationFrame(() => drawArcGauge(0, 'idle', false));
 });
 
-// Кнопка включения / остановки микрофона в шапке главного экрана
 toggleMicTopBtn.addEventListener('click', async () => {
-  if (audioController.isRunning) {
+  if (audioController.isRunning && !audioController.isInterrupted) {
     audioController.stopTuner();
     rmsFill.style.width = '0%';
+    micSelectWrap.classList.add('hidden');
     syncMicTopButton();
     resetMeterToIdle();
     return;
   }
 
-  // Повторный запуск микрофона — также синхронно разблокируем AudioContext в жесте клика
+  // Если поток был прерван iOS или выключен — пересоздаем свежий AudioContext и микрофон
+  const forceFresh = audioController.isInterrupted;
   try {
-    await audioController.startTunerFromGesture();
+    await audioController.startTunerFromGesture(audioController.selectedDeviceId, forceFresh);
     inlineAlert.classList.add('hidden');
+    resumeMicBtn.classList.add('hidden');
     syncMicTopButton();
     resetMeterToIdle();
+    await refreshMicDeviceList();
   } catch (err) {
-    // Возвращаем на стартовый экран с подробной инструкцией на русском
     tunerScreen.classList.add('hidden');
     startScreen.classList.remove('hidden');
     explainMicrophoneError(err);
@@ -641,10 +723,14 @@ toggleMicTopBtn.addEventListener('click', async () => {
 });
 
 function syncMicTopButton() {
-  if (audioController.isRunning) {
+  if (audioController.isRunning && !audioController.isInterrupted) {
     toggleMicTopBtn.classList.add('active');
     toggleMicTopBtn.classList.remove('stopped');
     micStateLabel.textContent = 'Слушаю';
+  } else if (audioController.isInterrupted) {
+    toggleMicTopBtn.classList.remove('active');
+    toggleMicTopBtn.classList.add('stopped');
+    micStateLabel.textContent = 'Пауза';
   } else {
     toggleMicTopBtn.classList.remove('active');
     toggleMicTopBtn.classList.add('stopped');
@@ -652,7 +738,6 @@ function syncMicTopButton() {
   }
 }
 
-// Калибровка эталона A4 (432..448 Гц)
 function setA4(nextVal) {
   state.a4 = Math.max(430, Math.min(450, nextVal));
   a4HzText.textContent = String(state.a4);
@@ -664,7 +749,6 @@ a4DecBtn.addEventListener('click', () => setA4(state.a4 - 1));
 a4IncBtn.addEventListener('click', () => setA4(state.a4 + 1));
 a4ResetBtn.addEventListener('click', () => setA4(440));
 
-// Переключатель эталонного звука струн
 refSoundToggleBtn.addEventListener('click', () => {
   state.playRefTone = !state.playRefTone;
   refSoundToggleBtn.ariaPressed = String(state.playRefTone);
@@ -672,7 +756,6 @@ refSoundToggleBtn.addEventListener('click', () => {
   refSoundToggleBtn.textContent = state.playRefTone ? '🔊 Тон' : '🔇 Тон';
 });
 
-// Возврат к автоматическому выбору струны
 autoModeBtn.addEventListener('click', () => {
   state.lockedStringNum = null;
   updateStringModeUI();
@@ -692,8 +775,12 @@ updateStringModeUI();
 
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {
-      // Безопасно игнорируем, если открыто не по HTTP(S)
-    });
+    navigator.serviceWorker
+      .register('./sw.js')
+      .then((reg) => {
+        // Принудительно проверяем свежую версию Service Worker при каждом запуске PWA
+        reg.update().catch(() => {});
+      })
+      .catch(() => {});
   });
 }
